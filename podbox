@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""podbox: build a Podman container from config and drop into an interactive shell."""
+
+import argparse
+import dataclasses
+import hashlib
+import os
+import pathlib
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+TAG_PREFIX = "podbox"
+
+DEFAULT_GLOBAL_CONFIG = """\
+default_image = "default"
+
+forward_env = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+]
+
+[images.default]
+base = "debian:trixie"
+packages = [
+    "bash", "ca-certificates", "curl", "git", "less",
+    "openssh-client", "procps", "sudo",
+    "nodejs", "npm", "python3", "python3-pip", "python3-venv",
+    "build-essential", "gdb",
+    "vim", "nano", "jq", "wget", "unzip", "zip",
+    "man-db", "htop", "ripgrep", "fd-find",
+    "tmux", "strace", "file",
+]
+install_commands = [
+    "npm install -g @anthropic-ai/claude-code",
+    "npm install -g @openai/codex",
+    "npm install -g @google/gemini-cli",
+    "curl -LsSf https://astral.sh/uv/install.sh | sh",
+]
+
+[images.minimal]
+base = "debian:trixie"
+packages = ["bash", "ca-certificates", "curl", "git", "sudo"]
+install_commands = []
+"""
+
+DEFAULT_LOCAL_CONFIG = """\
+image = "default"
+
+# Paths relative to $HOME to mount into the container
+# mounts_rw = [".claude", ".claude.json"]
+# mounts_ro = [".ssh"]
+
+# [env]
+# EDITOR = "vim"
+
+# extra_flags = ["--device", "/dev/fuse"]
+"""
+
+GLOBAL_CONFIG_DIR = pathlib.Path.home() / ".config" / "podbox"
+GLOBAL_CONFIG_PATH = GLOBAL_CONFIG_DIR / "config.toml"
+LOCAL_CONFIG_NAME = ".podbox.toml"
+
+
+# ---------------------------------------------------------------------------
+# Data
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class HostInfo:
+    user: str
+    uid: int
+    gid: int
+    home: pathlib.Path
+    cwd: pathlib.Path
+
+
+def get_host_info() -> HostInfo:
+    pw = pwd.getpwuid(os.getuid())
+    return HostInfo(
+        user=pw.pw_name,
+        uid=pw.pw_uid,
+        gid=pw.pw_gid,
+        home=pathlib.Path(pw.pw_dir),
+        cwd=pathlib.Path.cwd().resolve(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Config loading
+# ---------------------------------------------------------------------------
+
+def load_global_config() -> dict:
+    """Load global config, creating the default if it doesn't exist."""
+    if not GLOBAL_CONFIG_PATH.exists():
+        GLOBAL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        GLOBAL_CONFIG_PATH.write_text(DEFAULT_GLOBAL_CONFIG)
+        print(f"Created default config: {GLOBAL_CONFIG_PATH}", file=sys.stderr)
+    return tomllib.loads(GLOBAL_CONFIG_PATH.read_text())
+
+
+def load_local_config() -> dict | None:
+    """Load .podbox from the current directory, or None if absent."""
+    path = pathlib.Path.cwd() / LOCAL_CONFIG_NAME
+    if not path.exists():
+        return None
+    return tomllib.loads(path.read_text())
+
+
+def get_image_config(global_cfg: dict, image_name: str) -> dict:
+    """Look up an image definition by name. Exits on unknown name."""
+    images = global_cfg.get("images", {})
+    if image_name not in images:
+        available = ", ".join(sorted(images)) or "(none)"
+        print(f"Error: unknown image '{image_name}'. Available: {available}", file=sys.stderr)
+        sys.exit(1)
+    return images[image_name]
+
+
+# ---------------------------------------------------------------------------
+# Image tag
+# ---------------------------------------------------------------------------
+
+def compute_image_tag(global_cfg_text: str, image_name: str) -> str:
+    """Deterministic tag from global config content + image name."""
+    h = hashlib.sha256()
+    h.update(global_cfg_text.encode())
+    h.update(image_name.encode())
+
+    digest = h.hexdigest()[:12]
+    return f"{TAG_PREFIX}:{image_name}-{digest}"
+
+
+# ---------------------------------------------------------------------------
+# Containerfile generation
+# ---------------------------------------------------------------------------
+
+def detect_package_manager(base_image: str) -> str:
+    """Return 'apt' or 'dnf' based on the base image name."""
+    name = base_image.lower().split(":")[0].split("/")[-1]
+    if any(d in name for d in ("debian", "ubuntu")):
+        return "apt"
+    if any(d in name for d in ("fedora", "centos", "rhel", "almalinux", "rockylinux")):
+        return "dnf"
+    return "apt"  # default
+
+
+def generate_containerfile(host: HostInfo, image_cfg: dict) -> str:
+    """Build the full Containerfile string."""
+    base = image_cfg["base"]
+    packages = image_cfg.get("packages", [])
+    install_commands = image_cfg.get("install_commands", [])
+    pkg_mgr = detect_package_manager(base)
+
+    lines = [f"FROM {base}", ""]
+
+    # Install packages
+    if packages:
+        pkg_list = " ".join(packages)
+        if pkg_mgr == "apt":
+            lines.append(
+                f"RUN apt-get update && apt-get install -y --no-install-recommends {pkg_list}"
+                " && rm -rf /var/lib/apt/lists/*"
+            )
+        else:
+            lines.append(f"RUN dnf install -y {pkg_list} && dnf clean all")
+        lines.append("")
+
+    # Custom install commands
+    for cmd in install_commands:
+        lines.append(f"RUN {cmd}")
+    if install_commands:
+        lines.append("")
+
+    # User setup
+    lines += [
+        f"RUN mkdir -p /home/{host.user}",
+        f"RUN groupadd -g {host.gid} {host.user} 2>/dev/null || true",
+        f"RUN useradd -m -u {host.uid} -g {host.gid} -s /bin/bash {host.user} 2>/dev/null || true",
+        f"RUN echo '{host.user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/{host.user}",
+        "",
+        f"USER {host.uid}:{host.gid}",
+        f"WORKDIR /home/{host.user}",
+        'CMD ["/bin/bash", "-l"]',
+    ]
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Podman operations
+# ---------------------------------------------------------------------------
+
+def check_podman() -> None:
+    if not shutil.which("podman"):
+        print("Error: podman not found. Install it first (e.g. sudo apt install podman).", file=sys.stderr)
+        sys.exit(1)
+
+
+def podman_image_exists(tag: str) -> bool:
+    return subprocess.run(
+        ["podman", "image", "exists", tag],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def podman_build(tag: str, containerfile_content: str) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".Containerfile", delete=False) as f:
+        f.write(containerfile_content)
+        f.flush()
+        tmp_path = f.name
+    try:
+        print(f"Building image: {tag}", file=sys.stderr)
+        subprocess.run(
+            ["podman", "build", "-t", tag, "-f", tmp_path, "."],
+            check=True,
+        )
+    finally:
+        os.unlink(tmp_path)
+
+
+def podman_remove_image(tag: str) -> None:
+    subprocess.run(
+        ["podman", "rmi", "-f", tag],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def build_run_cmd(
+    host: HostInfo,
+    tag: str,
+    global_cfg: dict,
+    local_cfg: dict | None,
+    extra_args: list[str],
+) -> list[str]:
+    """Assemble the full podman-run command list."""
+    home_ctr = f"/home/{host.user}"
+
+    cmd = [
+        "podman", "run", "--rm", "-it",
+        "--userns=keep-id",
+        f"--env=HOME={home_ctr}",
+        f"--env=PATH=/usr/local/bin:/usr/bin:/bin",
+        # Always mount cwd rw
+        f"-v={host.cwd}:{host.cwd}",
+        f"-w={host.cwd}",
+    ]
+
+    # Forward host env vars (only if set)
+    for var in global_cfg.get("forward_env", []):
+        val = os.environ.get(var)
+        if val is not None:
+            cmd.append(f"--env={var}={val}")
+
+    # Additional mounts from .podbox.toml
+    if local_cfg:
+        for mode, key in [("rw", "mounts_rw"), ("ro", "mounts_ro")]:
+            for src_rel in local_cfg.get(key, []):
+                src_abs = host.home / src_rel
+                dst_abs = pathlib.Path(home_ctr) / src_rel
+                if not src_abs.exists():
+                    print(f"Warning: mount source {src_abs} does not exist, skipping.", file=sys.stderr)
+                    continue
+                cmd.append(f"-v={src_abs}:{dst_abs}:{mode}")
+
+        # Environment variables
+        for key, val in local_cfg.get("env", {}).items():
+            cmd.append(f"--env={key}={val}")
+
+        # Extra podman flags
+        for flag in local_cfg.get("extra_flags", []):
+            cmd.append(flag)
+
+    cmd.append(tag)
+
+    # Extra arguments become the container command
+    if extra_args:
+        cmd.extend(extra_args)
+
+    return cmd
+
+
+def podman_run(cmd: list[str]) -> None:
+    """Replace the current process with podman run."""
+    os.execvp(cmd[0], cmd)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="podbox",
+        description="Build a Podman container from config and drop into an interactive shell.",
+    )
+    p.add_argument("--rebuild", action="store_true", help="Force rebuild of the image")
+    p.add_argument("--init", action="store_true", help="Create a .podbox.toml template in the current directory")
+    p.add_argument("--config", action="store_true", help="Print global config path (create default if missing)")
+    p.add_argument("--dry-run", action="store_true", help="Print the podman command without executing")
+    p.add_argument("--show-containerfile", action="store_true", help="Print the generated Containerfile")
+    p.add_argument("--list", action="store_true", help="List available image names")
+    p.add_argument("--image", metavar="NAME", help="Override the image name for this run")
+    p.add_argument("command", nargs="*", help="Command to run inside the container (default: interactive shell)")
+    return p.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def _main() -> None:
+    args = parse_args()
+
+    # --init: write template .podbox to cwd
+    if args.init:
+        dest = pathlib.Path.cwd() / LOCAL_CONFIG_NAME
+        if dest.exists():
+            print(f"{dest} already exists.", file=sys.stderr)
+            sys.exit(1)
+        dest.write_text(DEFAULT_LOCAL_CONFIG)
+        print(f"Created {dest}")
+        return
+
+    # --config: show / create global config
+    if args.config:
+        load_global_config()  # ensures it exists
+        print(GLOBAL_CONFIG_PATH)
+        return
+
+    global_cfg = load_global_config()
+
+    # --list: print available image names
+    if args.list:
+        for name in sorted(global_cfg.get("images", {})):
+            print(name)
+        return
+
+    check_podman()
+
+    host = get_host_info()
+    local_cfg = load_local_config()
+
+    # Determine image name (--image flag > .podbox.toml > global default)
+    if args.image:
+        image_name = args.image
+    else:
+        image_name = (local_cfg or {}).get("image", global_cfg.get("default_image", "default"))
+    image_cfg = get_image_config(global_cfg, image_name)
+
+    # Compute tag (includes config content for auto-rebuild on changes)
+    global_cfg_text = GLOBAL_CONFIG_PATH.read_text()
+    tag = compute_image_tag(global_cfg_text, image_name)
+
+    # --show-containerfile
+    if args.show_containerfile:
+        print(generate_containerfile(host, image_cfg), end="")
+        return
+
+    # --rebuild
+    if args.rebuild:
+        podman_remove_image(tag)
+
+    # Build if needed
+    if not podman_image_exists(tag):
+        containerfile = generate_containerfile(host, image_cfg)
+        podman_build(tag, containerfile)
+
+    # Assemble run command
+    cmd = build_run_cmd(host, tag, global_cfg, local_cfg, args.command)
+
+    # --dry-run
+    if args.dry_run:
+        print(" \\\n  ".join(cmd))
+        return
+
+    podman_run(cmd)
+
+
+def main() -> None:
+    try:
+        _main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except tomllib.TOMLDecodeError as exc:
+        print(f"Error parsing TOML config: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
